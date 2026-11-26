@@ -8,14 +8,14 @@ tags:
 ```
 apt update  && apt install git python3-cryptography
 ```
-
+качаю спроекта aspia-update-manager
 ```
 git clone https://github.com/lumian/aspia-update-manager.git
 cd aspia-update-manager
 chmod 777 *.py
 ```
 
-генерую приватный и публичные ключи для подписи и кладу их в  keys/pub.key
+генерую приватный и публичные ключи для подписи и кладу их в  keys
 ```
 mkdir keys
 ./aspia_signer.py genkey keys/private.key > keys/pub.key
@@ -26,7 +26,7 @@ mkdir keys
 ./aspia_manager.py createvars
 ```
 
-Правлю его
+Правлю его. Оставляю только нужное.
 ```
 nano  .vars
 ```
@@ -78,7 +78,7 @@ nano  .vars
 ./aspia_manager.py channel create stable
 ```
 
-качаю с оригинального сайта
+качаю с оригинального сайта stable.json (чтобы самому не делать)
 ```
 wget https://aspia.org/updates/stable.json -O /var/www/html/aspia/stable.json
 ```
@@ -121,7 +121,7 @@ sudo ln -s /etc/nginx/sites-available/upaspia.test.ru /etc/nginx/sites-enabled/
 
 ```
 sudo nginx -t
-sudo systemctl reload nginx
+sudo systemctl restart nginx
 ```
 
 у меня сайт за реверсивным прокси. Сертификат выпускаю на нем 
