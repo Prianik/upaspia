@@ -4,11 +4,11 @@ tags:
   - nginx
 ---
 
-  
+ставлю нужные пакеты
 ```
 apt update  && apt install git python3-cryptography
 ```
-качаю спроекта aspia-update-manager
+качаю с проекта aspia-update-manager
 ```
 git clone https://github.com/lumian/aspia-update-manager.git
 cd aspia-update-manager
