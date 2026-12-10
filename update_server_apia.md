@@ -8,9 +8,9 @@ tags:
 ```
 apt update  && apt install git python3-cryptography
 ```
-качаю с проекта aspia-update-manager
+качаю с проекта aspia_manager.py и aspia_signer
 ```
-git clone https://github.com/lumian/aspia-update-manager.git
+mkdir aspia-update-manager
 cd aspia-update-manager
 chmod 777 *.py
 ```
@@ -18,7 +18,7 @@ chmod 777 *.py
 генерую приватный и публичные ключи для подписи и кладу их в  keys
 ```
 mkdir keys
-./aspia_signer.py genkey keys/private.key > keys/pub.key
+./aspia_signer genkey keys/private.key > keys/pub.key
 ```
 
 Создаю файл с переменными
@@ -68,9 +68,7 @@ nano  .vars
 [[https://aspia.org/updates/stable.json]]
 качаю файлы
 ```
-./aspia_manager.py download 3.0.37
-./aspia_manager.py download 3.3.5
-./aspia_manager.py download 3.5.2
+./aspia_manager.py download 3.7.1
 ```
 
 создаю канал  stable
@@ -80,7 +78,7 @@ nano  .vars
 
 качаю с оригинального сайта stable.json (чтобы самому не делать)
 ```
-wget https://aspia.org/updates/stable.json -O /var/www/html/aspia/stable.json
+./aspia_manager.py sigauto
 ```
 
 подписываю скаченный фал 
