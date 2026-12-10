@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """
-Aspia Manager: Скрипт для автоматизированного скачивания инсталляторов Aspia, 
+Aspia Manager: Скрипт для автоматизированного скачивания инсталляторов Aspia,
 очистки устаревших файлов, генерации релизных манифестов и управления каналами обновлений.
 Настройки загружаются из файла .vars в директории скрипта.
+
+Подписи выполняются внешним бинарником aspia_signer: схема 2 (ML-DSA-87 + Ed25519),
+файлы <name>.signatures рядом с каждым JSON.
 """
 
 import os
@@ -27,7 +30,7 @@ DEFAULT_CONFIG = {
     "TARGET_ROOT_DIR": "/var/www/aspia-updates/",
     "TARGET_STORAGE_DIR": "/var/www/aspia-updates/storage/",
     "UPDATE_BASE_URL": "https://aspia.example.com/update/storage/",
-    "ASPIA_SIGNER_PATH": "./aspia_signer.py",
+    "ASPIA_SIGNER_PATH": "./aspia_signer",
     "PRIVATE_KEY_PATH": "./keys/private.key",
     "DOWNLOAD_MAP": {
         "client": {
@@ -51,6 +54,26 @@ DEFAULT_CONFIG = {
     "ALLOWED_CHANNELS": ["stable", "beta", "alpha"]
 }
 
+# Допустимые значения по спецификации Aspia (source/base/update/README.md)
+DEFAULT_COMPONENTS = ("host", "client", "router", "relay")
+ALLOWED_OS = ("windows", "linux", "macosx", "android")
+ALLOWED_ARCH = ("x86", "x86_64", "arm", "arm64")
+ALLOWED_PACKAGE_FORMATS = ("msi", "deb", "rpm", "pkg", "apk")
+
+# Схема подписи 2 (ML-DSA-87 + Ed25519), файл <name>.signatures
+SIGNATURE_SCHEME = 2
+MAX_SIGNATURES = 8
+
+
+def version_sort_key(value):
+    """
+    Ключ сортировки версий. Извлекает числовые части, поэтому корректно
+    упорядочивает 3.9.0 < 3.10.0 и не падает на нестандартных значениях
+    (например, '@latest' или '3.1.2-beta').
+    """
+    parts = re.findall(r"\d+", str(value if value is not None else ""))
+    return tuple(int(p) for p in parts) if parts else (-1,)
+
 
 def load_config():
     """
@@ -59,18 +82,34 @@ def load_config():
     """
     if not os.path.exists(VARS_FILE):
         return None, "Файл конфигурации '.vars' не найден в директории скрипта."
-    
+
     try:
         with open(VARS_FILE, 'r', encoding='utf-8') as f:
             config = json.load(f)
-        
+
         required_keys = ["TARGET_ROOT_DIR", "TARGET_STORAGE_DIR", "UPDATE_BASE_URL",
                          "ASPIA_SIGNER_PATH", "PRIVATE_KEY_PATH",
                          "DOWNLOAD_MAP", "ALLOWED_CHANNELS"]
         for key in required_keys:
             if key not in config:
                 return None, f"В файле '.vars' отсутствует обязательный параметр: '{key}'."
-                
+
+        # Проверка типов: без неё, например, ALLOWED_CHANNELS строкой
+        # превращает проверку канала в поиск подстроки.
+        for key in ("TARGET_ROOT_DIR", "TARGET_STORAGE_DIR", "UPDATE_BASE_URL",
+                    "ASPIA_SIGNER_PATH", "PRIVATE_KEY_PATH"):
+            if not isinstance(config[key], str) or not config[key].strip():
+                return None, f"Параметр '{key}' в '.vars' должен быть непустой строкой."
+
+        if not isinstance(config["DOWNLOAD_MAP"], dict) or not config["DOWNLOAD_MAP"]:
+            return None, "Параметр 'DOWNLOAD_MAP' в '.vars' должен быть непустым объектом."
+
+        channels = config["ALLOWED_CHANNELS"]
+        if not isinstance(channels, list) or not channels:
+            return None, "Параметр 'ALLOWED_CHANNELS' в '.vars' должен быть непустым массивом."
+        if not all(isinstance(ch, str) and ch for ch in channels):
+            return None, "Все значения 'ALLOWED_CHANNELS' в '.vars' должны быть непустыми строками."
+
         return config, None
     except json.JSONDecodeError as e:
         return None, f"Некорректный формат JSON в файле '.vars'.\nПодробности: {e}"
@@ -78,15 +117,30 @@ def load_config():
         return None, f"Неожиданная ошибка при чтении файла '.vars': {e}"
 
 
+def ask_confirmation(prompt):
+    """
+    Запрашивает подтверждение у пользователя.
+    Возвращает True только при ответе 'y'.
+    В неинтерактивном режиме (cron, перенаправленный stdin) не падает,
+    а считает ответ отрицательным.
+    """
+    try:
+        response = input(prompt).strip().lower()
+    except EOFError:
+        print()
+        print("   ℹ️  Ввод недоступен (неинтерактивный запуск), считаем ответ 'N'.")
+        return False
+    return response == 'y'
+
+
 def handle_create_vars():
     """Создает файл .vars с настройками по умолчанию."""
     if os.path.exists(VARS_FILE):
         print(f"⚠️  Файл '{VARS_FILE}' уже существует.")
-        response = input("Перезаписать его настройками по умолчанию? (y/N): ").strip().lower()
-        if response != 'y':
+        if not ask_confirmation("Перезаписать его настройками по умолчанию? (y/N): "):
             print("   ⏭️  Операция отменена.")
             return False
-    
+
     try:
         with open(VARS_FILE, 'w', encoding='utf-8') as f:
             json.dump(DEFAULT_CONFIG, f, indent=4, ensure_ascii=False)
@@ -132,36 +186,249 @@ def resolve_path(path):
     return os.path.normpath(os.path.join(SCRIPT_DIR, path))
 
 
-def sign_json_file(filepath):
+def get_signer_path():
     """
-    Подписывает JSON файл с помощью внешней утилиты aspia_signer.
-    Возвращает True при успешной подписи, False при ошибке или пропуске.
+    Возвращает путь к бинарнику aspia_signer и проверяет его пригодность.
+    Возвращает (path, error_message или None).
     """
     signer_path = resolve_path(CONFIG["ASPIA_SIGNER_PATH"])
-    key_path = resolve_path(CONFIG["PRIVATE_KEY_PATH"])
-    
     if not os.path.isfile(signer_path):
-        print(f"   ⚠️  Пропуск подписи: утилита не найдена: {signer_path}")
+        return None, f"утилита не найдена: {signer_path}"
+    if not os.access(signer_path, os.X_OK):
+        return None, (
+            f"файл не исполняемый: {signer_path}\n"
+            f"       💡 Выполните: chmod +x {signer_path}"
+        )
+    return signer_path, None
+
+
+def format_signature_names(filepath):
+    """Возвращает имя файла подписи схемы 2 (для вывода)."""
+    sig_path = filepath + ".signatures"
+    return os.path.basename(sig_path) if os.path.isfile(sig_path) else "нет файла подписи"
+
+
+def validate_signatures_file(filepath):
+    """
+    Проверяет файл подписи <file>.signatures по требованиям README Aspia:
+      - JSON-объект с "format": 1;
+      - "signatures" — массив от 1 до 8 элементов (больше 8 — файл считается отсутствующим);
+      - каждая подпись содержит scheme, ed25519, mldsa87 и key;
+      - key — SHA-256 публичного ключа в hex (64 символа).
+
+    Возвращает (ok: bool, message: str).
+    """
+    sig_path = filepath + ".signatures"
+    if not os.path.isfile(sig_path):
+        return False, "файл .signatures отсутствует"
+
+    try:
+        with open(sig_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        return False, f".signatures не является корректным JSON: {e}"
+
+    if not isinstance(data, dict):
+        return False, ".signatures должен быть JSON-объектом"
+    if data.get("format") != 1:
+        return False, f".signatures: неверный format {data.get('format')!r} (ожидается 1)"
+
+    signatures = data.get("signatures")
+    if not isinstance(signatures, list) or not signatures:
+        return False, ".signatures: отсутствует непустой массив signatures"
+    if len(signatures) > MAX_SIGNATURES:
+        return False, (
+            f".signatures: {len(signatures)} подписей, "
+            f"допустимо не более {MAX_SIGNATURES} (файл считается отсутствующим)"
+        )
+
+    has_scheme2 = False
+    for index, entry in enumerate(signatures):
+        if not isinstance(entry, dict):
+            return False, f".signatures[{index}]: элемент не является объектом"
+        scheme = entry.get("scheme")
+        if scheme != SIGNATURE_SCHEME:
+            continue
+        has_scheme2 = True
+        for field in ("ed25519", "mldsa87"):
+            value = entry.get(field)
+            if not isinstance(value, str) or not value:
+                return False, f".signatures[{index}]: отсутствует поле '{field}' (схема 2)"
+        key = entry.get("key")
+        if not isinstance(key, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", key):
+            return False, f".signatures[{index}]: поле 'key' не является SHA-256 в hex"
+
+    if not has_scheme2:
+        return False, (
+            f".signatures: нет подписи схемы {SIGNATURE_SCHEME} "
+            f"(нужны ML-DSA-87 и Ed25519)"
+        )
+    return True, "структура .signatures корректна (схема 2)"
+
+
+def validate_manifest(manifest):
+    """
+    Проверяет манифест версии по требованиям README Aspia.
+    Возвращает список найденных нарушений (пустой список — всё в порядке).
+    """
+    problems = []
+    if not isinstance(manifest, dict):
+        return ["манифест не является JSON-объектом"]
+
+    if manifest.get("format") != 1:
+        problems.append(f"format должен быть 1, получено {manifest.get('format')!r}")
+
+    version = manifest.get("version")
+    if not isinstance(version, str) or not validate_version(version):
+        problems.append(f"version должен быть версией вида '3.a.b', получено {version!r}")
+
+    description = manifest.get("description")
+    if not isinstance(description, str) or not description.strip():
+        problems.append("description не должен быть пустым")
+    else:
+        if "\n" in description or "\r" in description:
+            problems.append("description должен быть одной строкой")
+        if len(description) > 4096:
+            problems.append(f"description длиннее 4096 символов ({len(description)})")
+
+    path = manifest.get("path")
+    if not isinstance(path, str) or not path.strip():
+        problems.append("path не должен быть пустым")
+    elif path.endswith("/"):
+        problems.append("path не должен оканчиваться на '/'")
+
+    packages = manifest.get("packages")
+    if not isinstance(packages, dict):
+        return problems + ["packages должен быть объектом"]
+
+    for component, os_dict in packages.items():
+        if component not in DEFAULT_COMPONENTS:
+            problems.append(f"packages: недопустимый компонент '{component}'")
+        if not isinstance(os_dict, dict):
+            problems.append(f"packages.{component} должен быть объектом")
+            continue
+        for os_name, arch_dict in os_dict.items():
+            if os_name not in ALLOWED_OS:
+                problems.append(f"packages.{component}: недопустимая ОС '{os_name}'")
+            if not isinstance(arch_dict, dict):
+                problems.append(f"packages.{component}.{os_name} должен быть объектом")
+                continue
+            for arch, pkg_list in arch_dict.items():
+                if arch not in ALLOWED_ARCH:
+                    problems.append(f"packages.{component}.{os_name}: недопустимая архитектура '{arch}'")
+                if not isinstance(pkg_list, list):
+                    problems.append(f"packages.{component}.{os_name}.{arch} должен быть массивом")
+                    continue
+                for pkg in pkg_list:
+                    if not isinstance(pkg, dict):
+                        problems.append(f"packages.{component}.{os_name}.{arch}: элемент не объект")
+                        continue
+                    filename = pkg.get("file")
+                    pkg_format = pkg.get("format")
+                    sha256 = pkg.get("sha256")
+
+                    if not isinstance(filename, str) or not filename.strip():
+                        problems.append(f"packages.{component}.{os_name}.{arch}: пустое поле 'file'")
+                        continue
+                    if "/" in filename or "\\" in filename:
+                        problems.append(
+                            f"packages.{component}.{os_name}.{arch}: 'file' должно быть именем "
+                            f"файла, а не адресом: {filename!r}"
+                        )
+
+                    if pkg_format not in ALLOWED_PACKAGE_FORMATS:
+                        problems.append(
+                            f"{filename}: недопустимый format {pkg_format!r} "
+                            f"(разрешены: {', '.join(ALLOWED_PACKAGE_FORMATS)})"
+                        )
+
+                    if not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+                        problems.append(
+                            f"{filename}: sha256 должен быть 64 символами нижнего регистра hex"
+                        )
+
+                    if isinstance(path, str) and path.strip() and filename.strip():
+                        combined = f"{path.rstrip('/')}/{filename}"
+                        if not (10 <= len(combined) <= 256):
+                            problems.append(
+                                f"{filename}: длина 'path/file' вне диапазона 10..256 "
+                                f"({len(combined)})"
+                            )
+
+    return problems
+
+
+def filter_signer_stderr(stderr_text):
+    """
+    Отфильтровывает служебные строки лога aspia_signer ('"INFO"', '[INFO]',
+    'INFO ...' и т.п.), оставляя только содержательные сообщения об ошибках.
+    """
+    if not stderr_text:
+        return ""
+    lines = []
+    for line in stderr_text.strip().splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        # Пропускаем строки лога вида: "INFO" "2026/12/07 ...", [INFO] ..., INFO ...
+        if re.match(r'^[\["(]?\s*(INFO|WARNING|DEBUG|TRACE)\b', stripped, re.IGNORECASE):
+            continue
+        lines.append(stripped)
+    return "\n".join(lines)
+
+
+def sign_json_file(filepath):
+    """
+    Подписывает JSON файл с помощью внешнего бинарника aspia_signer.
+    Ключ схемы 2 создаёт рядом <file>.signatures (ML-DSA-87 + Ed25519).
+
+    Возвращает True при успешной подписи, False при ошибке или пропуске.
+    """
+    signer_path, err = get_signer_path()
+    if err:
+        print(f"   ⚠️  Пропуск подписи: {err}")
         return False
+
+    key_path = resolve_path(CONFIG["PRIVATE_KEY_PATH"])
     if not os.path.isfile(key_path):
         print(f"   ⚠️  Пропуск подписи: приватный ключ не найден: {key_path}")
         return False
-    
+
+    # Запоминаем mtime до подписи, чтобы понять, обновился ли файл подписи
     try:
-        # Используем sys.executable, чтобы запустить скрипт тем же интерпретатором Python
+        mtime_before = os.path.getmtime(filepath)
+    except OSError:
+        mtime_before = 0
+
+    try:
         result = subprocess.run(
-            [sys.executable, signer_path, "sign", key_path, filepath],
+            [signer_path, "sign", key_path, filepath],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=60
         )
         if result.returncode == 0:
-            print(f"   🔏 Файл успешно подписан: {os.path.basename(filepath)}.sig")
+            sig_path = filepath + ".signatures"
+            created = []
+            if os.path.isfile(sig_path):
+                try:
+                    if os.path.getmtime(sig_path) >= mtime_before - 1:
+                        created.append(os.path.basename(sig_path))
+                except OSError:
+                    pass
+            if created:
+                print(f"   🔏 Файл успешно подписан: {', '.join(created)}")
+            else:
+                # Код возврата 0, но файла подписи рядом нет — успех не подтверждён.
+                print(f"   ⚠️  Утилита завершилась успешно, но файл подписи рядом с "
+                      f"{os.path.basename(filepath)} не найден.")
             return True
         else:
             print(f"   ❌ Ошибка подписи файла {os.path.basename(filepath)}:")
-            if result.stderr:
-                for line in result.stderr.strip().splitlines():
+            details = filter_signer_stderr(result.stderr)
+            if details:
+                for line in details.splitlines():
                     print(f"      {line}")
             return False
     except subprocess.TimeoutExpired:
@@ -174,33 +441,35 @@ def sign_json_file(filepath):
 
 def verify_json_file(filepath):
     """
-    Проверяет подпись JSON файла с помощью внешней утилиты aspia_signer.
-    Использует тот же файл приватного ключа, что и для подписи.
+    Проверяет подпись JSON файла с помощью внешнего бинарника aspia_signer.
+    Для ключа схемы 2 используется <file>.signatures.
+
     Возвращает кортеж: (status: True/False/None, message: str)
       - True  : подпись валидна
       - False : подпись невалидна или ошибка проверки
       - None  : проверка пропущена (утилита или ключ отсутствуют)
     """
-    signer_path = resolve_path(CONFIG["ASPIA_SIGNER_PATH"])
+    signer_path, err = get_signer_path()
+    if err:
+        return None, err
+
     key_path = resolve_path(CONFIG["PRIVATE_KEY_PATH"])
-    
-    if not os.path.isfile(signer_path):
-        return None, f"утилита не найдена: {signer_path}"
     if not os.path.isfile(key_path):
         return None, f"приватный ключ не найден: {key_path}"
-    
+
     try:
         result = subprocess.run(
-            [sys.executable, signer_path, "verify", key_path, filepath],
+            [signer_path, "verify", key_path, filepath],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=60
         )
         if result.returncode == 0:
             return True, "подпись валидна"
         else:
-            err_msg = result.stderr.strip() if result.stderr else "невалидная подпись"
-            return False, err_msg
+            details = filter_signer_stderr(result.stderr)
+            return False, details if details else "невалидная подпись"
     except subprocess.TimeoutExpired:
         return False, "таймаут проверки"
     except Exception as e:
@@ -210,66 +479,70 @@ def verify_json_file(filepath):
 def handle_resign():
     """
     Восстанавливает подписи всех JSON файлов в корневой директории репозитория.
-    Использует команду signdir, которая рекурсивно подписывает все JSON файлы
-    в указанной директории и её поддиректориях.
+    Использует команду signdir внешнего бинарника aspia_signer, которая
+    рекурсивно подписывает все JSON файлы в указанной директории.
+
+    ВАЖНО: ML-DSA-87 (схема 2) недетерминирован — каждый запуск signdir
+    создаёт новые <file>.signatures, даже если JSON не менялся. Это нормально
+    и соответствует README Aspia.
     """
     print("\n" + "="*80)
     print("🔐 ВОССТАНОВЛЕНИЕ ПОДПИСЕЙ JSON ФАЙЛОВ")
     print("="*80)
-    
-    signer_path = resolve_path(CONFIG["ASPIA_SIGNER_PATH"])
-    key_path = resolve_path(CONFIG["PRIVATE_KEY_PATH"])
-    root_dir = get_root_dir()
-    
-    # Проверка наличия утилиты
-    if not os.path.isfile(signer_path):
-        print(f"   ❌ Утилита подписи не найдена: {signer_path}")
+
+    signer_path, err = get_signer_path()
+    if err:
+        print(f"   ❌ Утилита подписи недоступна: {err}")
         return False
-    
-    # Проверка наличия приватного ключа
+
+    key_path = resolve_path(CONFIG["PRIVATE_KEY_PATH"])
     if not os.path.isfile(key_path):
         print(f"   ❌ Приватный ключ не найден: {key_path}")
         return False
-    
-    # Проверка наличия корневой директории
+
+    root_dir = get_root_dir()
     if not os.path.isdir(root_dir):
         print(f"   ❌ Корневая директория репозитория не найдена: {root_dir}")
         print("   💡 Сначала создайте каналы командой 'channel create <канал>'")
         return False
-    
+
     # Подсчет количества JSON файлов перед подписанием
     json_files_count = 0
     for dirpath, _, filenames in os.walk(root_dir):
         for filename in filenames:
             if filename.endswith(".json"):
                 json_files_count += 1
-    
+
     if json_files_count == 0:
         print(f"   ⚠️  В директории '{root_dir}' не найдено ни одного JSON файла.")
         print("   💡 Сначала создайте каналы и манифесты версий.")
         return False
-    
+
     print(f"   📁 Директория для подписи : {root_dir}")
     print(f"   🔑 Приватный ключ         : {key_path}")
     print(f"   🛠️  Утилита подписи        : {signer_path}")
     print(f"   📄 Найдено JSON файлов    : {json_files_count}")
     print()
+    print("   ℹ️  Схема 2 (ML-DSA-87) недетерминирована:")
+    print("       каждый запуск создаёт новые <file>.signatures, даже если JSON не менялся.")
+    print()
     print("   🔄 Выполняется массовая подпись (signdir)...")
     print("-" * 80)
-    
+
     try:
         result = subprocess.run(
-            [sys.executable, signer_path, "signdir", key_path, root_dir],
+            [signer_path, "signdir", key_path, root_dir],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=300
         )
-        
-        # Выводим stdout утилиты (обычно там список подписанных файлов)
+
+        # Выводим содержательный stdout утилиты
         if result.stdout:
             for line in result.stdout.strip().splitlines():
                 print(f"   {line}")
-        
+
         if result.returncode == 0:
             print("-" * 80)
             print(f"   ✅ Подписи успешно восстановлены для всех JSON файлов в '{root_dir}'")
@@ -277,9 +550,10 @@ def handle_resign():
         else:
             print("-" * 80)
             print(f"   ❌ Ошибка при массовом подписании (код возврата: {result.returncode})")
-            if result.stderr:
+            details = filter_signer_stderr(result.stderr)
+            if details:
                 print("   Подробности:")
-                for line in result.stderr.strip().splitlines():
+                for line in details.splitlines():
                     print(f"      {line}")
             return False
     except subprocess.TimeoutExpired:
@@ -290,22 +564,22 @@ def handle_resign():
         print("-" * 80)
         print(f"   ❌ Ошибка при вызове утилиты подписи: {e}")
         return False
-
+# -------------------------------------------------------------------------------------------------------
 
 def handle_sig_auto():
     """
-    Скачивает официальный stable.json с сайта Aspia и сохраняет его
-    в корневую директорию репозитория (TARGET_ROOT_DIR).
-    Аналог: wget https://aspia.org/updates/stable.json -O /var/www/html/aspia/stable.json
+    Скачивает официальный stable.json (и, если опубликованы, файлы подписи)
+    с сайта Aspia и сохраняет их в корневую директорию репозитория
+    (TARGET_ROOT_DIR). Запись выполняется атомарно, через временный файл.
     """
     print("\n" + "="*80)
     print("📥 ЗАГРУЗКА ОФИЦИАЛЬНОГО stable.json")
     print("="*80)
-    
-    official_url = "https://aspia.org/updates/stable.json"
+
+    official_base = "https://aspia.org/updates/stable.json"
     root_dir = get_root_dir()
     dest_path = os.path.join(root_dir, "stable.json")
-    
+
     # Проверка и создание корневой директории
     if not os.path.isdir(root_dir):
         print(f"   ⚠️  Корневая директория не найдена: {root_dir}")
@@ -319,65 +593,96 @@ def handle_sig_auto():
         except Exception as e:
             print(f"   ❌ Ошибка при создании директории: {e}")
             return False
-    
-    print(f"   🌐 Источник  : {official_url}")
+
+    print(f"   🌐 Источник  : {official_base}")
     print(f"   📁 Назначение: {dest_path}")
     print()
-    
-    # Скачиваем во временный файл, чтобы не повредить существующий при ошибке
-    tmp_path = dest_path + ".tmp"
-    
+
+    # Скачиваем основной JSON
+    main_tmp = dest_path + ".tmp"
     try:
         req = urllib.request.Request(
-            official_url,
+            official_base,
             headers={'User-Agent': 'Mozilla/5.0 (Aspia Manager)'}
         )
         with urllib.request.urlopen(req, timeout=30) as response:
             data = response.read()
-        
+
         # Проверяем, что это валидный JSON перед записью
         try:
             parsed = json.loads(data.decode('utf-8'))
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
             print(f"   ❌ Полученные данные не являются валидным JSON: {e}")
             return False
-        
-        with open(tmp_path, 'wb') as f:
+
+        with open(main_tmp, 'wb') as f:
             f.write(data)
-        
-        # Атомарная замена (не повредит существующий файл при сбое)
-        os.replace(tmp_path, dest_path)
-        
-        print(f"   ✅ Файл успешно загружен ({len(data)} байт)")
-        print(f"   📄 Сохранен: {dest_path}")
-        
-        # Краткая информация о содержимом
+
+        os.replace(main_tmp, dest_path)
+
+        print(f"   ✅ stable.json загружен ({len(data)} байт)")
         latest = parsed.get("targets", {}).get("latest")
         if latest:
             print(f"   ℹ️  latest в официальном stable.json: {latest}")
-        
-        print("\n   💡 Файл заменён «как есть» с официального сайта.")
-        print("   💡 Если нужна локальная подпись — выполните: ./aspia_manager.py resign")
-        print("="*80 + "\n")
-        return True
-        
     except urllib.error.HTTPError as e:
-        print(f"   ❌ Ошибка HTTP {e.code}: {e.reason}")
+        print(f"   ❌ Ошибка HTTP {e.code} при загрузке stable.json: {e.reason}")
         return False
     except urllib.error.URLError as e:
         print(f"   ❌ Ошибка сети: {e.reason}")
         return False
     except Exception as e:
-        print(f"   ❌ Ошибка при загрузке: {e}")
+        print(f"   ❌ Ошибка при загрузке stable.json: {e}")
         return False
     finally:
-        # Убираем временный файл, если он остался
-        if os.path.exists(tmp_path):
+        if os.path.exists(main_tmp):
             try:
-                os.remove(tmp_path)
+                os.remove(main_tmp)
             except Exception:
                 pass
 
+    # Скачиваем файл подписи схемы 2: отсутствие (404) не критично — предупреждаем
+    print("\n   🔐 Файл подписи:")
+    got_signature = False
+    suffix = ".signatures"
+    sig_url = official_base + suffix
+    sig_dest = dest_path + suffix
+    sig_tmp = sig_dest + ".tmp"
+    try:
+        req = urllib.request.Request(
+            sig_url,
+            headers={'User-Agent': 'Mozilla/5.0 (Aspia Manager)'}
+        )
+        with urllib.request.urlopen(req, timeout=30) as response:
+            sig_data = response.read()
+        with open(sig_tmp, 'wb') as f:
+            f.write(sig_data)
+        os.replace(sig_tmp, sig_dest)
+        print(f"      ✅ {os.path.basename(sig_dest)} ({len(sig_data)} байт)")
+        got_signature = True
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            print(f"      ⏭️  {os.path.basename(sig_dest)} не опубликован (404)")
+        else:
+            print(f"      ⚠️  {os.path.basename(sig_dest)}: ошибка HTTP {e.code}")
+    except urllib.error.URLError as e:
+        print(f"      ⚠️  {os.path.basename(sig_dest)}: ошибка сети ({e.reason})")
+    except Exception as e:
+        print(f"      ⚠️  {os.path.basename(sig_dest)}: {e}")
+    finally:
+        if os.path.exists(sig_tmp):
+            try:
+                os.remove(sig_tmp)
+            except Exception:
+                pass
+
+    if not got_signature:
+        print("      ⚠️  Файл подписи не загружен.")
+        print("      💡 Проверьте подписи командой 'check' или восстановите их командой 'resign'.")
+
+    print("="*80 + "\n")
+    return True
+
+# ---------------------------------------------------------------------------------------------
 
 def parse_installer_filename(filename):
     """
@@ -418,23 +723,23 @@ def handle_sha256_version(version):
     print("\n" + "="*80)
     print(f"🔢 ПЕРЕСЧЁТ SHA256 И МАНИФЕСТ ДЛЯ ВЕРСИИ {version}")
     print("="*80)
-    
+
     if not validate_version(version):
         print(f"❌ Ошибка: Неверный формат версии '{version}'. Ожидается '3.a.b'.")
         return False
-    
+
     storage_dir = get_storage_dir()
     versions_dir = get_versions_dir()
     version_storage_dir = os.path.join(storage_dir, version)
     manifest_path = os.path.join(versions_dir, f"{version}.json")
-    
+
     # 1. Проверка директории версии
     if not os.path.isdir(version_storage_dir):
         print(f"❌ Ошибка: Директория версии не найдена: {version_storage_dir}")
-        print(f"   💡 Создайте её и положите туда инсталляторы.")
+        print("   💡 Создайте её и положите туда инсталляторы.")
         return False
-    
-    # 2. Сбор файлов (исключая *.sha256, *.json, *.sig, скрытые)
+
+    # 2. Сбор файлов (исключая *.sha256, *.json, *.sig, *.signatures, скрытые)
     all_files = []
     skipped = []
     for name in sorted(os.listdir(version_storage_dir)):
@@ -442,51 +747,52 @@ def handle_sha256_version(version):
         if not os.path.isfile(full):
             continue
         lower = name.lower()
-        if lower.endswith(".sha256") or lower.endswith(".json") or lower.endswith(".sig"):
+        if lower.endswith(".sha256") or lower.endswith(".json") \
+                or lower.endswith(".sig") or lower.endswith(".signatures"):
             skipped.append((name, "служебный файл"))
             continue
         if name.startswith("."):
             skipped.append((name, "скрытый файл"))
             continue
         all_files.append(name)
-    
+
     if not all_files:
         print(f"❌ Ошибка: В директории '{version_storage_dir}' нет файлов для обработки.")
         return False
-    
+
     print(f"   📁 Директория : {version_storage_dir}")
     print(f"   📄 Найдено файлов инсталляторов: {len(all_files)}")
     if skipped:
         print(f"   ⏭️  Пропущено служебных/скрытых: {len(skipped)}")
-    
+
     # 3. Подсчёт SHA256, создание .sha256, сбор записей для манифеста
     packages_accum = {}   # component -> os -> arch -> list of {format, file, sha256}
     problems = []
     ok_count = 0
-    
+
     for filename in all_files:
         filepath = os.path.join(version_storage_dir, filename)
-        
+
         # Парсим имя
         info = parse_installer_filename(filename)
         if not info:
             problems.append((filename, "не распознано имя (ожидается aspia-<comp>-<ver>-<arch>.<ext>)"))
             print(f"\n   ⚠️  {filename}")
-            print(f"       ⚠️  Не распознано имя, пропуск.")
+            print("       ⚠️  Не распознано имя, пропуск.")
             continue
-        
+
         if info["version"] != version:
             problems.append((filename, f"версия в имени '{info['version']}' != '{version}'"))
             print(f"\n   ⚠️  {filename}")
             print(f"       ⚠️  Версия в имени файла '{info['version']}' не совпадает с '{version}', пропуск.")
             continue
-        
+
         print(f"\n   📦 {filename}")
         print(f"       ├─ Компонент  : {info['component']}")
         print(f"       ├─ ОС         : {info['os']}")
         print(f"       ├─ Архитектура: {info['arch']}")
         print(f"       ├─ Формат     : {info['format']}")
-        
+
         # SHA256
         try:
             sha256_hash = calculate_sha256(filepath)
@@ -495,7 +801,7 @@ def handle_sha256_version(version):
             problems.append((filename, f"ошибка чтения: {e}"))
             print(f"       ├─ ❌ Ошибка вычисления SHA256: {e}")
             continue
-        
+
         # .sha256-файл
         sha256_path = filepath + ".sha256"
         try:
@@ -506,7 +812,7 @@ def handle_sha256_version(version):
             problems.append((filename, f"ошибка записи .sha256: {e}"))
             print(f"       └─ ❌ Ошибка записи .sha256: {e}")
             continue
-        
+
         # Аккумуляция в packages
         comp = info["component"]
         os_name = info["os"]
@@ -515,7 +821,7 @@ def handle_sha256_version(version):
             arch_keys = ["x86_64", "arm64"]
         else:
             arch_keys = [info["arch"]]
-        
+
         packages_accum.setdefault(comp, {})
         packages_accum[comp].setdefault(os_name, {})
         for ak in arch_keys:
@@ -526,15 +832,26 @@ def handle_sha256_version(version):
                 "sha256": sha256_hash,
             })
         ok_count += 1
-    
+
     if ok_count == 0:
         print("\n❌ Ни одного файла не удалось обработать. Манифест не создан.")
         return False
-    
-    # 4. Загрузка существующего манифеста (merge) или создание нового
-    existing = load_json_file(manifest_path) or {}
+
+    # 4. Загрузка существующего манифеста (merge) или создание нового.
+    # Битый манифест нельзя молча заменять новым: иначе теряются записи,
+    # которые нельзя восстановить по файлам в директории версии.
+    try:
+        existing = load_json_file(manifest_path, strict=True) or {}
+    except ValueError as e:
+        print(f"\n❌ Ошибка: существующий манифест {manifest_path} {e}")
+        print("   💡 Исправьте или удалите файл манифеста вручную, затем повторите.")
+        return False
+    if not isinstance(existing, dict):
+        print(f"\n❌ Ошибка: манифест {manifest_path} имеет неверную структуру (ожидался объект).")
+        return False
+
     base_url = CONFIG["UPDATE_BASE_URL"].rstrip('/')
-    
+
     manifest = {
         "format": 1,
         "version": version,
@@ -547,8 +864,12 @@ def handle_sha256_version(version):
             "host": {}, "client": {}, "router": {}, "relay": {}
         },
     }
-    
-    # Переносим старые записи (если были) — чтобы не потерять ранее добавленное
+
+    # Переносим старые записи (если были) — чтобы не потерять ранее добавленное,
+    # но только те, чьи файлы реально существуют в директории версии.
+    # Иначе удалённый инсталлятор навсегда останется в манифесте и сделает
+    # невозможной проверку целостности версии.
+    stale_removed = 0
     old_packages = existing.get("packages", {}) or {}
     for comp, os_dict in old_packages.items():
         if comp not in manifest["packages"]:
@@ -557,9 +878,16 @@ def handle_sha256_version(version):
             manifest["packages"][comp].setdefault(os_name, {})
             for arch, pkg_list in (arch_dict or {}).items():
                 manifest["packages"][comp][os_name].setdefault(arch, [])
-                for pkg in pkg_list:
+                for pkg in (pkg_list or []):
+                    filename = pkg.get("file") if isinstance(pkg, dict) else None
+                    if not filename:
+                        continue
+                    if not os.path.isfile(os.path.join(version_storage_dir, filename)):
+                        stale_removed += 1
+                        print(f"   🗑️  Удалена устаревшая запись из манифеста: {filename}")
+                        continue
                     manifest["packages"][comp][os_name][arch].append(pkg)
-    
+
     # Мержим новые записи: обновляем по (component, os, arch, file)
     added = 0
     updated = 0
@@ -583,7 +911,7 @@ def handle_sha256_version(version):
                         if existing_list[idx].get("sha256") != new_pkg["sha256"]:
                             existing_list[idx]["sha256"] = new_pkg["sha256"]
                             updated += 1
-    
+
     # Удаляем пустые ветки
     for comp in list(manifest["packages"].keys()):
         if not manifest["packages"][comp]:
@@ -596,24 +924,26 @@ def handle_sha256_version(version):
                     for arch in list(manifest["packages"][comp][os_name].keys()):
                         if not manifest["packages"][comp][os_name][arch]:
                             del manifest["packages"][comp][os_name][arch]
-    
+
     # 5. Запись манифеста
     os.makedirs(versions_dir, exist_ok=True)
     if not save_json_file(manifest_path, manifest):
         print(f"\n❌ Не удалось сохранить манифест: {manifest_path}")
         return False
-    
+
     print("\n" + "="*80)
     print("📄 МАНИФЕСТ")
     print("="*80)
     print(f"   📄 Путь               : {manifest_path}")
     print(f"   ➕ Добавлено записей  : {added}")
     print(f"   🔄 Обновлено (sha256) : {updated}")
-    
+    if stale_removed:
+        print(f"   🗑️  Удалено устаревших : {stale_removed}")
+
     # 6. Подпись манифеста
     print("\n" + "-"*80)
     sign_json_file(manifest_path)
-    
+
     # 7. Итог
     print("\n" + "="*80)
     print("📊 ИТОГ")
@@ -636,22 +966,22 @@ def print_manual():
 Использование:
   ./{script_name}                                     # Показать это сообщение
   ./{script_name} createvars                          # Создать файл .vars с настройками по умолчанию
-  
+
   [Управление релизами]
   ./{script_name} download <версия>                   # Скачать файлы, очистить лишнее и создать манифест
   ./{script_name} sha256 <версия>                     # Пересчитать SHA256 и дополнить манифест вручную
-  
+
   [Управление каналами обновлений]
   ./{script_name} channel create <канал>              # Создать или сбросить канал (stable, beta, alpha)
   ./{script_name} channel <канал> latest <версия>     # Установить последнюю версию для канала
   ./{script_name} channel <канал> add <источник> <цель> # Добавить правило обновления (напр. 3.0.37 @latest)
   ./{script_name} channel <канал> remove <источник>   # Удалить правило обновления для версии-источника
   ./{script_name} channel <канал> list                # Показать текущую конфигурацию канала
-  
+
   [Проверка и восстановление целостности]
   ./{script_name} check                               # Проверить целостность всей конфигурации репозитория
   ./{script_name} resign                              # Восстановить подписи всех JSON файлов в репозитории
-  ./{script_name} sigauto                             # Скачать официальный stable.json в TARGET_ROOT_DIR
+  ./{script_name} sigauto                             # Скачать официальный stable.json (+ подписи) в TARGET_ROOT_DIR
 
 Параметры:
   <канал>   - Имя канала: только "stable", "beta" или "alpha"
@@ -659,13 +989,23 @@ def print_manual():
   <источник>- Версия, с которой выполняется обновление (например: 3.0.37)
   <цель>    - Версия назначения или метка "@latest"
 
+Подписи (схема 2: ML-DSA-87 + Ed25519, для Aspia 3.7.0+):
+  Используется внешний бинарник aspia_signer (путь задаётся в ASPIA_SIGNER_PATH).
+  Рядом с каждым JSON создаётся один файл подписи:
+    <file>.signatures  - JSON: format 1, массив signatures, схема 2
+  Приватный ключ схемы 2 = seed ML-DSA-87 (32 байта) + приватный Ed25519 (32 байта) = 64 байта.
+  Публичный ключ схемы 2 = публичный ML-DSA-87 (2592 байта) + публичный Ed25519 (32 байта) = 2624 байта.
+  Создать ключ:  aspia_signer genkey <private-key>
+  Подписать:     aspia_signer sign <private-key> <file>
+  Проверить:     aspia_signer verify <public-key> <file>
+
 Настройка:
   Все настройки хранятся в файле '.vars' в той же директории, что и скрипт.
   Файл имеет формат JSON. Список параметров:
   - TARGET_ROOT_DIR     : Корневая директория сервера обновлений.
   - TARGET_STORAGE_DIR  : Абсолютный путь к директории хранения инсталляторов.
   - UPDATE_BASE_URL     : Публичный URL-путь к директории storage.
-  - ASPIA_SIGNER_PATH   : Путь к утилите aspia_signer.py (допускается относительный).
+  - ASPIA_SIGNER_PATH   : Путь к БИНАРНИКУ aspia_signer (допускается относительный).
   - PRIVATE_KEY_PATH    : Путь к приватному ключу (используется и для подписи, и для проверки).
   - DOWNLOAD_MAP        : Словарь, определяющий необходимые компоненты, платформы и расширения.
 ================================================================================
@@ -703,12 +1043,41 @@ def get_os_from_ext(ext):
 
 
 def download_file(url, dest_path):
-    """Скачивает файл по URL и сохраняет его в dest_path"""
+    """
+    Скачивает файл по URL и сохраняет его в dest_path атомарно:
+    данные пишутся во временный файл и подменяют цель только после успешной
+    загрузки, поэтому оборванное соединение не оставит «битый» инсталлятор.
+    Дополнительно сверяется фактический размер с Content-Length: urllib не
+    считает ошибкой преждевременно закрытое соединение.
+    """
+    tmp_path = dest_path + ".part"
     try:
         req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
         with urllib.request.urlopen(req, timeout=30) as response:
-            with open(dest_path, 'wb') as out_file:
-                out_file.write(response.read())
+            expected_len = response.headers.get("Content-Length")
+            written = 0
+            with open(tmp_path, 'wb') as out_file:
+                while True:
+                    chunk = response.read(1024 * 256)
+                    if not chunk:
+                        break
+                    out_file.write(chunk)
+                    written += len(chunk)
+
+        if expected_len is not None:
+            try:
+                expected_len_int = int(expected_len)
+            except ValueError:
+                expected_len_int = None
+            if expected_len_int is not None and written != expected_len_int:
+                return False, (
+                    f"Загрузка неполная: получено {written} из {expected_len_int} байт"
+                )
+
+        if written == 0:
+            return False, "Получен пустой файл"
+
+        os.replace(tmp_path, dest_path)
         return True, "Успешно сохранено"
     except urllib.error.HTTPError as e:
         if e.code == 404:
@@ -717,74 +1086,143 @@ def download_file(url, dest_path):
             return False, f"Ошибка HTTP {e.code}"
     except Exception as e:
         return False, f"Ошибка: {e}"
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
-def load_json_file(filepath):
-    """Безопасно загружает JSON файл"""
+def load_json_file(filepath, strict=False):
+    """
+    Безопасно загружает JSON файл.
+
+    strict=False : при ошибке чтения печатает сообщение и возвращает None
+                   (отсутствие файла и битый файл не различаются).
+    strict=True  : битый/нечитаемый файл приводит к исключению ValueError,
+                   чтобы вызывающий код не затёр повреждённые данные
+                   новым содержимым. Отсутствие файла по-прежнему даёт None.
+    """
     try:
         with open(filepath, 'r', encoding='utf-8') as f:
             return json.load(f)
     except FileNotFoundError:
         return None
-    except json.JSONDecodeError as e:
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        if strict:
+            raise ValueError(f"файл повреждён и не может быть прочитан: {e}") from e
         print(f"   ❌ Ошибка чтения JSON {filepath}: {e}")
         return None
 
 
 def save_json_file(filepath, data):
-    """Безопасно сохраняет JSON файл"""
+    """Безопасно сохраняет JSON файл (атомарно, через временный файл)"""
+    tmp_path = filepath + ".tmp"
     try:
-        with open(filepath, 'w', encoding='utf-8') as f:
+        with open(tmp_path, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, filepath)
         return True
     except Exception as e:
         print(f"   ❌ Ошибка записи JSON {filepath}: {e}")
         return False
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def get_expected_files_from_manifest(manifest):
     """Извлекает список всех имен файлов из манифеста версии"""
     files = []
-    packages = manifest.get("packages", {})
+    if not isinstance(manifest, dict):
+        return files
+    packages = manifest.get("packages")
+    if not isinstance(packages, dict):
+        return files
     for component, os_dict in packages.items():
+        if not isinstance(os_dict, dict):
+            continue
         for os_name, arch_dict in os_dict.items():
+            if not isinstance(arch_dict, dict):
+                continue
             for arch, pkg_list in arch_dict.items():
+                if not isinstance(pkg_list, list):
+                    continue
                 for pkg in pkg_list:
-                    if "file" in pkg:
+                    if isinstance(pkg, dict) and pkg.get("file"):
                         files.append(pkg["file"])
     return files
 
 
-def validate_version_integrity(version):
+def validate_version_integrity(version, check_hashes=False):
     """
     Комплексная проверка целостности версии:
     1. Наличие манифеста в директории versions/.
     2. Наличие директории версии в TARGET_STORAGE_DIR.
     3. Наличие всех файлов инсталляторов, перечисленных в манифесте.
+    4. При check_hashes=True — совпадение SHA256 файлов с указанными в манифесте.
     Возвращает кортеж: (is_valid: bool, message: str)
     """
     versions_dir = get_versions_dir()
     storage_dir = get_storage_dir()
-    
+
     manifest_path = os.path.join(versions_dir, f"{version}.json")
     manifest = load_json_file(manifest_path)
     if not manifest:
         return False, f"Манифест версии не найден: {manifest_path}"
-    
+    if not isinstance(manifest, dict):
+        return False, f"Манифест версии имеет неверную структуру: {manifest_path}"
+
     version_storage_dir = os.path.join(storage_dir, version)
     if not os.path.isdir(version_storage_dir):
         return False, f"Директория версии не найдена: {version_storage_dir}"
-    
+
     expected_files = get_expected_files_from_manifest(manifest)
     missing_files = []
     for filename in expected_files:
         file_path = os.path.join(version_storage_dir, filename)
         if not os.path.isfile(file_path):
             missing_files.append(filename)
-            
+
     if missing_files:
         return False, f"Отсутствуют файлы инсталляторов ({len(missing_files)} шт.): {', '.join(missing_files[:3])}..."
-    
+
+    if check_hashes:
+        bad_hashes = []
+        packages = manifest.get("packages") or {}
+        for os_dict in packages.values():
+            if not isinstance(os_dict, dict):
+                continue
+            for arch_dict in os_dict.values():
+                if not isinstance(arch_dict, dict):
+                    continue
+                for pkg_list in arch_dict.values():
+                    if not isinstance(pkg_list, list):
+                        continue
+                    for pkg in pkg_list:
+                        if not isinstance(pkg, dict):
+                            continue
+                        filename = pkg.get("file")
+                        expected = pkg.get("sha256")
+                        if not filename or not expected:
+                            continue
+                        try:
+                            actual = calculate_sha256(os.path.join(version_storage_dir, filename))
+                        except Exception as e:
+                            bad_hashes.append(f"{filename} (ошибка чтения: {e})")
+                            continue
+                        if actual != expected:
+                            bad_hashes.append(filename)
+        if bad_hashes:
+            return False, (
+                f"SHA256 не совпадает для {len(bad_hashes)} файл(ов): "
+                f"{', '.join(bad_hashes[:3])}..."
+            )
+
     return True, "OK"
 
 
@@ -795,15 +1233,22 @@ def handle_channel_create(channel):
         return False
 
     root_dir = get_root_dir()
-    os.makedirs(root_dir, exist_ok=True)
-    
+    try:
+        os.makedirs(root_dir, exist_ok=True)
+    except PermissionError:
+        print(f"   ❌ Ошибка: Нет прав на создание директории '{root_dir}'.")
+        print("   💡 Запустите скрипт с правами root или проверьте права на директорию.")
+        return False
+    except Exception as e:
+        print(f"   ❌ Ошибка при создании директории '{root_dir}': {e}")
+        return False
+
     filepath = os.path.join(root_dir, f"{channel}.json")
-    
+
     if os.path.exists(filepath):
         print(f"⚠️  Файл канала '{channel}.json' уже существует.")
         print("⚠️  ВНИМАНИЕ: Перезапись удалит ВСЕ текущие правила и настройки этого канала!")
-        response = input("Продолжить и перезаписать файл? (y/N): ").strip().lower()
-        if response != 'y':
+        if not ask_confirmation("Продолжить и перезаписать файл? (y/N): "):
             print("   ⏭️  Операция отменена пользователем.")
             return False
 
@@ -812,7 +1257,7 @@ def handle_channel_create(channel):
         "targets": {},
         "updates": []
     }
-    
+
     if save_json_file(filepath, initial_data):
         print(f"   ✅ Канал '{channel}' успешно создан/сброшен: {filepath}")
         sign_json_file(filepath)
@@ -838,14 +1283,17 @@ def handle_channel_latest(channel, version):
 
     root_dir = get_root_dir()
     filepath = os.path.join(root_dir, f"{channel}.json")
-    
+
     channel_data = load_json_file(filepath)
     if not channel_data:
         print(f"   ❌ Файл канала не найден. Сначала создайте его: ./{get_script_name()} channel create {channel}")
         return False
 
+    # Файл канала мог быть отредактирован вручную: не рассчитываем на наличие ключей
+    if not isinstance(channel_data.get("targets"), dict):
+        channel_data["targets"] = {}
     channel_data["targets"]["latest"] = version
-    
+
     if save_json_file(filepath, channel_data):
         print(f"   ✅ Версия '{version}' успешно установлена как 'latest' для канала '{channel}'")
         sign_json_file(filepath)
@@ -861,7 +1309,7 @@ def handle_channel_add(channel, source, target):
     if not validate_version(source):
         print(f"❌ Ошибка: Неверный формат версии-источника '{source}'.")
         return False
-    
+
     if target != "@latest" and not validate_version(target):
         print(f"❌ Ошибка: Неверный формат цели '{target}'. Ожидается версия '3.a.b' или '@latest'.")
         return False
@@ -872,7 +1320,7 @@ def handle_channel_add(channel, source, target):
         root_dir = get_root_dir()
         filepath = os.path.join(root_dir, f"{channel}.json")
         channel_data = load_json_file(filepath)
-        
+
         if channel_data and "latest" in channel_data.get("targets", {}):
             version_to_validate = channel_data["targets"]["latest"]
         else:
@@ -893,22 +1341,24 @@ def handle_channel_add(channel, source, target):
     root_dir = get_root_dir()
     filepath = os.path.join(root_dir, f"{channel}.json")
     channel_data = load_json_file(filepath)
-    
+
     if not channel_data:
         print(f"   ❌ Файл канала не найден. Сначала создайте его: ./{get_script_name()} channel create {channel}")
         return False
 
     # Удаляем существующее правило для этого источника (должен быть только один entry per released version)
-    original_len = len(channel_data.get("updates", []))
-    channel_data["updates"] = [u for u in channel_data.get("updates", []) if u.get("source") != source]
-    
+    updates_list = channel_data.get("updates")
+    if not isinstance(updates_list, list):
+        updates_list = []
+    original_len = len(updates_list)
+    channel_data["updates"] = [u for u in updates_list if u.get("source") != source]
+    replaced = original_len > len(channel_data["updates"])
+
     # Добавляем новое правило
-    if "updates" not in channel_data:
-        channel_data["updates"] = []
     channel_data["updates"].append({"source": source, "target": target})
-    
+
     if save_json_file(filepath, channel_data):
-        if original_len > len(channel_data["updates"]):
+        if replaced:
             print(f"   ⚠️  Предыдущее правило для источника '{source}' было заменено.")
         print(f"   ✅ Добавлено правило обновления: {source} -> {target} в канале '{channel}'")
         print(f"   ℹ️  Целевая версия '{version_to_validate}' успешно прошла проверку целостности.")
@@ -929,18 +1379,18 @@ def handle_channel_remove(channel, source):
     root_dir = get_root_dir()
     filepath = os.path.join(root_dir, f"{channel}.json")
     channel_data = load_json_file(filepath)
-    
+
     if not channel_data:
-        print(f"   ❌ Файл канала не найден.")
+        print("   ❌ Файл канала не найден.")
         return False
 
     original_len = len(channel_data.get("updates", []))
     channel_data["updates"] = [u for u in channel_data.get("updates", []) if u.get("source") != source]
-    
+
     if len(channel_data["updates"]) == original_len:
         print(f"   ⚠️  Правило для источника '{source}' не найдено в канале '{channel}'.")
         return False
-        
+
     if save_json_file(filepath, channel_data):
         print(f"   ✅ Правило обновления для источника '{source}' удалено из канала '{channel}'")
         sign_json_file(filepath)
@@ -958,34 +1408,42 @@ def handle_channel_list(channel):
     versions_dir = get_versions_dir()
     filepath = os.path.join(root_dir, f"{channel}.json")
     channel_data = load_json_file(filepath)
-    
+
     if not channel_data:
         print(f"   ❌ Файл канала '{channel}.json' не найден.")
+        return False
+    if not isinstance(channel_data, dict):
+        print(f"   ❌ Файл канала '{channel}.json' имеет неверную структуру (ожидался объект).")
         return False
 
     print(f"\n📊 Конфигурация канала: {channel.upper()}")
     print("-" * 50)
-    
-    targets = channel_data.get("targets", {})
+
+    targets = channel_data.get("targets")
+    if not isinstance(targets, dict):
+        targets = {}
     print("🎯 Цели (targets):")
     if not targets:
         print("   (пусто)")
     else:
         for key, value in targets.items():
             print(f"   - {key}: {value}")
-            
-    updates = channel_data.get("updates", [])
+
+    updates = channel_data.get("updates")
+    if not isinstance(updates, list):
+        updates = []
     print("\n🔄 Правила обновлений (updates):")
     if not updates:
         print("   (пусто)")
     else:
         # Сортировка правил по полю source в числовом (версионном) порядке
-        # Например: "3.0.2" -> [3, 0, 2], "3.0.19" -> [3, 0, 19]
         sorted_updates = sorted(
-            updates, 
-            key=lambda x: [int(p) for p in x.get("source", "0").split(".")]
+            updates,
+            key=lambda x: version_sort_key(x.get("source") if isinstance(x, dict) else "")
         )
         for rule in sorted_updates:
+            if not isinstance(rule, dict):
+                continue
             print(f"   - {rule.get('source')} -> {rule.get('target')}")
     print("-" * 50)
 
@@ -993,42 +1451,46 @@ def handle_channel_list(channel):
     # ПРОВЕРКА ПОДПИСЕЙ
     # ==========================================================================
     print("\n🔐 Проверка подписей:")
-    
+
     # 1. Проверка подписи JSON канала
     status, msg = verify_json_file(filepath)
+    sig_names = format_signature_names(filepath)
     if status is True:
-        print(f"   ✅ {channel}.json          : {msg}")
+        print(f"   ✅ {channel}.json          : {msg} [{sig_names}]")
     elif status is False:
-        print(f"   ❌ {channel}.json          : {msg}")
+        print(f"   ❌ {channel}.json          : {msg} [{sig_names}]")
     else:
         print(f"   ⚠️  {channel}.json          : пропуск ({msg})")
-    
+
     # 2. Сбор всех целевых версий для проверки их манифестов
     versions_to_verify = set()
     if "latest" in targets:
         versions_to_verify.add(targets["latest"])
     for rule in updates:
+        if not isinstance(rule, dict):
+            continue
         target = rule.get("target")
         if target and target != "@latest" and validate_version(target):
             versions_to_verify.add(target)
-    
+
     if not versions_to_verify:
         print("   ℹ️  Целевые версии не заданы, нечего проверять.")
     else:
-        for ver in sorted(list(versions_to_verify), reverse=True):
+        for ver in sorted(versions_to_verify, key=version_sort_key, reverse=True):
             manifest_path = os.path.join(versions_dir, f"{ver}.json")
             if not os.path.isfile(manifest_path):
                 print(f"   ⚠️  {ver}.json        : манифест отсутствует")
                 continue
-            
+
             status, msg = verify_json_file(manifest_path)
+            sig_names = format_signature_names(manifest_path)
             if status is True:
-                print(f"   ✅ {ver}.json        : {msg}")
+                print(f"   ✅ {ver}.json        : {msg} [{sig_names}]")
             elif status is False:
-                print(f"   ❌ {ver}.json        : {msg}")
+                print(f"   ❌ {ver}.json        : {msg} [{sig_names}]")
             else:
                 print(f"   ⚠️  {ver}.json        : пропуск ({msg})")
-    
+
     print("-" * 50 + "\n")
     return True
 
@@ -1038,13 +1500,12 @@ def handle_repo_check():
     print("\n" + "="*80)
     print("🔍 ПРОВЕРКА КОНФИГУРАЦИИ РЕПОЗИТОРИЯ")
     print("="*80)
-    
+
     root_dir = get_root_dir()
     versions_dir = get_versions_dir()
-    storage_dir = get_storage_dir()
-    
+
     issues = []
-    
+
     # 1. Проверка наличия всех трех файлов каналов
     print("\n📂 1. Проверка файлов каналов:")
     for ch in CONFIG["ALLOWED_CHANNELS"]:
@@ -1054,7 +1515,7 @@ def handle_repo_check():
         else:
             print(f"   ❌ {ch}.json ОТСУТСТВУЕТ")
             issues.append(f"Отсутствует файл канала: {ch}.json")
-    
+
     # 2. Сбор всех целевых версий из конфигурации каналов
     versions_to_check = set()
     print("\n📂 2. Анализ правил каналов:")
@@ -1062,25 +1523,34 @@ def handle_repo_check():
         ch_file = os.path.join(root_dir, f"{ch}.json")
         if not os.path.isfile(ch_file):
             continue
-        
+
         ch_data = load_json_file(ch_file)
-        if not ch_data:
+        if not ch_data or not isinstance(ch_data, dict):
+            if os.path.isfile(ch_file):
+                issues.append(f"Файл канала не читается как JSON-объект: {ch}.json")
             continue
-        
+
         # Проверка targets.latest
-        if "latest" in ch_data.get("targets", {}):
-            ver = ch_data["targets"]["latest"]
+        ch_targets = ch_data.get("targets")
+        if not isinstance(ch_targets, dict):
+            ch_targets = {}
+        if "latest" in ch_targets:
+            ver = ch_targets["latest"]
             versions_to_check.add(ver)
             print(f"   ℹ️  Канал '{ch}': latest -> {ver}")
-        
+
         # Сортируем правила для красивого вывода при проверке
-        updates = ch_data.get("updates", [])
+        updates = ch_data.get("updates")
+        if not isinstance(updates, list):
+            updates = []
         sorted_updates = sorted(
-            updates, 
-            key=lambda x: [int(p) for p in x.get("source", "0").split(".")]
+            updates,
+            key=lambda x: version_sort_key(x.get("source") if isinstance(x, dict) else "")
         )
-        
+
         for rule in sorted_updates:
+            if not isinstance(rule, dict):
+                continue
             target = rule.get("target")
             if target and target != "@latest" and validate_version(target):
                 versions_to_check.add(target)
@@ -1093,7 +1563,7 @@ def handle_repo_check():
     if not versions_to_check:
         print("   ⚠️  Целевые версии не найдены в конфигурации каналов.")
     else:
-        for ver in sorted(list(versions_to_check), reverse=True):
+        for ver in sorted(versions_to_check, key=version_sort_key, reverse=True):
             print(f"\n   🔹 Версия: {ver}")
             is_valid, msg = validate_version_integrity(ver)
             if is_valid:
@@ -1101,45 +1571,76 @@ def handle_repo_check():
             else:
                 print(f"      ❌ ОШИБКА: {msg}")
                 issues.append(f"Версия {ver}: {msg}")
-    
+
+            # Соответствие манифеста требованиям README Aspia
+            manifest_path = os.path.join(versions_dir, f"{ver}.json")
+            manifest = load_json_file(manifest_path)
+            if manifest:
+                problems = validate_manifest(manifest)
+                if problems:
+                    print(f"      ❌ Манифест не соответствует требованиям ({len(problems)}):")
+                    for problem in problems:
+                        print(f"         - {problem}")
+                    issues.append(
+                        f"Манифест {ver}.json не соответствует требованиям: {problems[0]}"
+                    )
+                else:
+                    print("      ✅ Манифест соответствует требованиям README")
+            else:
+                issues.append(f"Манифест {ver}.json не читается")
+
     # ==========================================================================
-    # 4. ПРОВЕРКА ПОДПИСЕЙ ВСЕХ JSON ФАЙЛОВ
+    # 4. ПРОВЕРКА НАЛИЧИЯ ФАЙЛОВ ПОДПИСИ
     # ==========================================================================
-    print("\n🔐 4. Проверка подписей JSON файлов:")
-    
-    # Проверяем все файлы каналов
+
+    print("\n🔐 4. Проверка наличия файлов подписи:")
+    json_files_to_check = []
+
+    # JSON каналов
     for ch in CONFIG["ALLOWED_CHANNELS"]:
         ch_file = os.path.join(root_dir, f"{ch}.json")
-        if not os.path.isfile(ch_file):
-            continue
-        
-        status, msg = verify_json_file(ch_file)
-        if status is True:
-            print(f"   ✅ {ch}.json          : {msg}")
-        elif status is False:
-            print(f"   ❌ {ch}.json          : {msg}")
-            issues.append(f"Неличная подпись: {ch}.json ({msg})")
-        else:
-            print(f"   ⚠️  {ch}.json          : пропуск ({msg})")
-    
-    # Проверяем все манифесты целевых версий
-    if versions_to_check:
-        for ver in sorted(list(versions_to_check), reverse=True):
-            manifest_path = os.path.join(versions_dir, f"{ver}.json")
-            if not os.path.isfile(manifest_path):
-                continue  # Отсутствие файла уже отмечено в этапе 3
-            
-            status, msg = verify_json_file(manifest_path)
-            if status is True:
-                print(f"   ✅ {ver}.json        : {msg}")
-            elif status is False:
-                print(f"   ❌ {ver}.json        : {msg}")
-                issues.append(f"Неличная подпись: {ver}.json ({msg})")
-            else:
-                print(f"   ⚠️  {ver}.json        : пропуск ({msg})")
+        if os.path.isfile(ch_file):
+            json_files_to_check.append(ch_file)
+
+    # Манифесты целевых версий
+    for ver in versions_to_check:
+        manifest_path = os.path.join(versions_dir, f"{ver}.json")
+        if os.path.isfile(manifest_path):
+            json_files_to_check.append(manifest_path)
+
+    if not json_files_to_check:
+        print("   ℹ️  Нет JSON файлов для проверки подписей.")
     else:
-        print("   ℹ️  Нет целевых версий для проверки подписей манифестов.")
-    
+        for json_file in json_files_to_check:
+            base = os.path.basename(json_file)
+            sig_ok, sig_msg = validate_signatures_file(json_file)
+
+            if sig_ok:
+                print(f"   ✅ {base:20s} : .signatures (схема 2)")
+            elif not os.path.isfile(json_file + ".signatures"):
+                print(f"   ❌ {base:20s} : НЕТ ФАЙЛА ПОДПИСИ")
+                issues.append(f"Нет файла .signatures: {base}")
+            else:
+                print(f"   ❌ {base:20s} : .signatures некорректен")
+                print(f"      ❌ {sig_msg}")
+                issues.append(f"Некорректный .signatures: {base} ({sig_msg})")
+
+    # ==========================================================================
+    # 5. ПРОВЕРКА ПОДПИСЕЙ ВСЕХ JSON ФАЙЛОВ
+    # ==========================================================================
+    print("\n🔐 5. Проверка подписей JSON файлов:")
+    for json_file in json_files_to_check:
+        base = os.path.basename(json_file)
+        status, msg = verify_json_file(json_file)
+        sig_names = format_signature_names(json_file)
+        if status is True:
+            print(f"   ✅ {base:20s} : {msg} [{sig_names}]")
+        elif status is False:
+            print(f"   ❌ {base:20s} : {msg} [{sig_names}]")
+            issues.append(f"Невалидная подпись: {base} ({msg})")
+        else:
+            print(f"   ⚠️  {base:20s} : пропуск ({msg})")
+
     # Итоговый отчет
     print("\n" + "="*80)
     print("📊 ИТОГОВЫЙ ОТЧЕТ")
@@ -1154,16 +1655,33 @@ def handle_repo_check():
         print("   💡 Если проблемы только с подписями, используйте команду 'resign' для их восстановления.")
     print("="*80 + "\n")
 
+    return not issues
+
+
+def setup_console_output():
+    """
+    Делает вывод устойчивым к не-UTF8 консолям и перенаправлению в файл.
+    Без этого print() с эмодзи падает с UnicodeEncodeError при запуске из cron
+    или при перенаправлении вывода в файл с кодировкой, отличной от UTF-8.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
 
 def main():
     global CONFIG
-    
+
+    setup_console_output()
+
     if len(sys.argv) < 2:
         print_manual()
         sys.exit(0)
-    
+
     command = sys.argv[1]
-    
+
     # ==========================================================================
     # ОБРАБОТКА КОМАНДЫ CREATEVARS (без проверки конфигурации)
     # ==========================================================================
@@ -1177,18 +1695,18 @@ def main():
     config, error = load_config()
     if error:
         print(f"❌ Ошибка конфигурации: {error}")
-        print(f"\n💡 Для создания файла с настройками по умолчанию выполните команду:")
+        print("\n💡 Для создания файла с настройками по умолчанию выполните команду:")
         print(f"   ./{get_script_name()} createvars\n")
         sys.exit(1)
-    
+
     CONFIG = config
 
     # ==========================================================================
     # ОБРАБОТКА КОМАНДЫ CHECK
     # ==========================================================================
     if command == "check":
-        handle_repo_check()
-        sys.exit(0)
+        success = handle_repo_check()
+        sys.exit(0 if success else 1)
 
     # ==========================================================================
     # ОБРАБОТКА КОМАНДЫ RESIGN (восстановление подписей)
@@ -1198,9 +1716,9 @@ def main():
         sys.exit(0 if success else 1)
 
     # ==========================================================================
-    # ОБРАБОТКА КОМАНДЫ SIGAUTO (загрузка официального stable.json)
+    # ОБРАБОТКА КОМАНДЫ SIGAUTO (загрузка официального stable.json + подписей)
     # ==========================================================================
-    if command in ("sigauto"):
+    if command == "sigauto":
         success = handle_sig_auto()
         sys.exit(0 if success else 1)
 
@@ -1223,61 +1741,62 @@ def main():
             print("❌ Ошибка: Не указано действие или имя канала.")
             print_manual()
             sys.exit(1)
-            
+
         subcommand = sys.argv[2]
-        
+        channel_success = True
+
         if subcommand == "create":
             if len(sys.argv) < 4:
                 print("❌ Ошибка: Не указано имя канала.")
                 print(f"   Использование: ./{get_script_name()} channel create <канал>")
                 sys.exit(1)
-            handle_channel_create(sys.argv[3])
-            
+            channel_success = handle_channel_create(sys.argv[3])
+
         elif subcommand in CONFIG["ALLOWED_CHANNELS"]:
             channel = subcommand
             if len(sys.argv) < 4:
                 print(f"❌ Ошибка: Не указано действие для канала '{channel}'.")
                 print("   Доступные действия: latest, add, remove, list")
                 sys.exit(1)
-                
+
             action = sys.argv[3]
-            
+
             if action == "latest":
                 if len(sys.argv) < 5:
-                    print(f"❌ Ошибка: Не указана версия.")
+                    print("❌ Ошибка: Не указана версия.")
                     print(f"   Использование: ./{get_script_name()} channel {channel} latest <версия>")
                     sys.exit(1)
-                handle_channel_latest(channel, sys.argv[4])
-                
+                channel_success = handle_channel_latest(channel, sys.argv[4])
+
             elif action == "add":
                 if len(sys.argv) < 6:
-                    print(f"❌ Ошибка: Не указаны источник и цель.")
+                    print("❌ Ошибка: Не указаны источник и цель.")
                     print(f"   Использование: ./{get_script_name()} channel {channel} add <источник> <цель>")
                     sys.exit(1)
-                handle_channel_add(channel, sys.argv[4], sys.argv[5])
-                
+                channel_success = handle_channel_add(channel, sys.argv[4], sys.argv[5])
+
             elif action == "remove":
                 if len(sys.argv) < 5:
-                    print(f"❌ Ошибка: Не указан источник.")
+                    print("❌ Ошибка: Не указан источник.")
                     print(f"   Использование: ./{get_script_name()} channel {channel} remove <источник>")
                     sys.exit(1)
-                handle_channel_remove(channel, sys.argv[4])
-                
+                channel_success = handle_channel_remove(channel, sys.argv[4])
+
             elif action == "list":
-                handle_channel_list(channel)
-                
+                channel_success = handle_channel_list(channel)
+
             else:
                 print(f"❌ Неизвестное действие '{action}' для канала.")
                 print("   Доступные действия: latest, add, remove, list")
                 sys.exit(1)
-                
+
         else:
             print(f"❌ Неизвестная подкоманда или неверное имя канала: '{subcommand}'")
             print(f"   Разрешенные каналы: {', '.join(CONFIG['ALLOWED_CHANNELS'])}")
             print("   Используйте 'create' для создания нового канала.")
             sys.exit(1)
-            
-        sys.exit(0)
+
+        sys.exit(0 if channel_success else 1)
 
     # ==========================================================================
     # ОБРАБОТКА КОМАНДЫ DOWNLOAD
@@ -1286,23 +1805,23 @@ def main():
         print(f"❌ Неизвестная команда: '{command}'")
         print_manual()
         sys.exit(1)
-        
+
     if len(sys.argv) < 3:
         print("❌ Ошибка: Не указана версия.")
         print_manual()
         sys.exit(1)
-        
+
     version = sys.argv[2]
-    
+
     if not validate_version(version):
         print(f"❌ Ошибка: Неверный формат версии '{version}'.")
         print("   Версия должна соответствовать формату '3.a.b' (например, 3.1.2).")
         sys.exit(1)
-        
+
     storage_dir = get_storage_dir()
     versions_dir = get_versions_dir()
     version_storage_dir = os.path.join(storage_dir, version)
-    
+
     # Создаем необходимые директории
     for d in [version_storage_dir, versions_dir]:
         try:
@@ -1310,92 +1829,44 @@ def main():
         except PermissionError:
             print(f"❌ Ошибка: Нет прав для создания директории '{d}'. Запустите от имени root или проверьте права.")
             sys.exit(1)
-            
+
     print(f"📁 Директория хранения  : {version_storage_dir}")
     print(f"📁 Директория манифестов: {versions_dir}")
-    
-    # ЭТАП 1: ОЧИСТКА УСТАРЕВШИХ ФАЙЛОВ
-    print("\n" + "="*80)
-    print("🧹 ЭТАП 1: Проверка и очистка устаревших файлов")
-    print("="*80)
-    
-    expected_files = set()
-    for component, platforms in CONFIG["DOWNLOAD_MAP"].items():
-        for platform, extensions in platforms.items():
-            for ext in extensions:
-                filename = f"aspia-{component}-{version}-{platform}.{ext}"
-                expected_files.add(filename)
-                expected_files.add(filename + ".sha256")
-    
-    cleaned_count = 0
-    if os.path.exists(version_storage_dir):
-        for item in os.listdir(version_storage_dir):
-            item_path = os.path.join(version_storage_dir, item)
-            if os.path.isfile(item_path) and item not in expected_files:
-                try:
-                    os.remove(item_path)
-                    print(f"   🗑️  Удален устаревший файл: {item}")
-                    cleaned_count += 1
-                except Exception as e:
-                    print(f"   ⚠️  Не удалось удалить {item}: {e}")
-    
-    if cleaned_count == 0:
-        print("   ✅ Устаревшие файлы не найдены, директория чиста.")
-    else:
-        print(f"   ✅ Очистка завершена. Удалено файлов: {cleaned_count}")
 
-    # ЭТАП 2: СКАЧИВАНИЕ И ВЫЧИСЛЕНИЕ ХЭШЕЙ
+    # ЭТАП 1: СКАЧИВАНИЕ И ВЫЧИСЛЕНИЕ ХЭШЕЙ
     print("\n" + "="*80)
-    print("🚀 ЭТАП 2: Скачивание и обработка файлов")
+    print("🚀 ЭТАП 1: Скачивание и обработка файлов")
     print("="*80)
-    
+
     download_map = CONFIG["DOWNLOAD_MAP"]
     base_github_url = "https://github.com/dchapyshev/aspia/releases/download"
-    
+
     manifest = {
         "format": 1,
         "version": version,
         "description": f"Aspia {version} release",
         "path": CONFIG["UPDATE_BASE_URL"].rstrip('/') + "/" + version,
-        "packages": {
-            "host": {}, "client": {}, "router": {}, "relay": {}
-        }
+        "packages": {}
     }
-    
-    for component, platforms in download_map.items():
-        if component not in manifest["packages"]:
-            continue
-        for platform, extensions in platforms.items():
-            for ext in extensions:
-                os_name = get_os_from_ext(ext)
-                if os_name == "unknown":
-                    continue
-                
-                if os_name not in manifest["packages"][component]:
-                    manifest["packages"][component][os_name] = {}
-                if platform not in manifest["packages"][component][os_name]:
-                    manifest["packages"][component][os_name][platform] = []
-                
-                filename = f"aspia-{component}-{version}-{platform}.{ext}"
-                manifest["packages"][component][os_name][platform].append({
-                    "format": ext,
-                    "file": filename,
-                    "sha256": ""
-                })
 
+    # Манифест наполняется только успешно обработанными файлами: записи с
+    # пустым sha256 сделали бы манифест невалидным для клиентов Aspia.
     success_count = 0
     fail_count = 0
-    
+
     for component, platforms in download_map.items():
+        if component not in DEFAULT_COMPONENTS:
+            print(f"   ⚠️  Компонент '{component}' отсутствует в спецификации Aspia, пропуск.")
+            continue
         for platform, extensions in platforms.items():
             for ext in extensions:
                 filename = f"aspia-{component}-{version}-{platform}.{ext}"
                 url = f"{base_github_url}/v{version}/{filename}"
                 dest_path = os.path.join(version_storage_dir, filename)
                 sha256_file_path = dest_path + ".sha256"
-                
+
                 print(f"\n📦 Файл: {filename}")
-                
+
                 file_exists = os.path.exists(dest_path)
                 if file_exists:
                     print("   ├─ Статус : Уже существует (пропуск скачивания)")
@@ -1409,7 +1880,7 @@ def main():
                         print(f"   ├─ Статус : ❌ Ошибка ({msg})")
                         fail_count += 1
                         continue
-                
+
                 print("   ├─ SHA256 : Вычисление хэша...")
                 try:
                     sha256_hash = calculate_sha256(dest_path)
@@ -1418,7 +1889,7 @@ def main():
                     print(f"   │           ❌ Ошибка вычисления хэша: {e}")
                     fail_count += 1
                     continue
-                
+
                 try:
                     with open(sha256_file_path, "w", encoding="utf-8") as f:
                         f.write(f"{sha256_hash}  {filename}\n")
@@ -1427,31 +1898,94 @@ def main():
                     print(f"   └─ Файл   : ❌ Ошибка сохранения .sha256 ({e})")
                     fail_count += 1
                     continue
-                
+
                 os_name = get_os_from_ext(ext)
-                if os_name != "unknown" and component in manifest["packages"]:
-                    if os_name in manifest["packages"][component] and platform in manifest["packages"][component][os_name]:
-                        for pkg in manifest["packages"][component][os_name][platform]:
-                            if pkg["file"] == filename:
-                                pkg["sha256"] = sha256_hash
-                                break
-                
+                if os_name == "unknown":
+                    print(f"   ├─ Статус : ⚠️  Неизвестное расширение '{ext}', пропуск")
+                    continue
+
+                manifest["packages"].setdefault(component, {})
+                manifest["packages"][component].setdefault(os_name, {})
+                manifest["packages"][component][os_name].setdefault(platform, [])
+                manifest["packages"][component][os_name][platform].append({
+                    "format": ext,
+                    "file": filename,
+                    "sha256": sha256_hash
+                })
+
                 success_count += 1
+
+    # Удаляем пустые ветки, чтобы в манифесте не оставались пустые объекты
+    for comp in list(manifest["packages"].keys()):
+        if not manifest["packages"][comp]:
+            del manifest["packages"][comp]
+            continue
+        for os_name in list(manifest["packages"][comp].keys()):
+            if not manifest["packages"][comp][os_name]:
+                del manifest["packages"][comp][os_name]
+                continue
+            for arch in list(manifest["packages"][comp][os_name].keys()):
+                if not manifest["packages"][comp][os_name][arch]:
+                    del manifest["packages"][comp][os_name][arch]
+
+    if success_count == 0:
+        print("\n❌ Ни одного файла не удалось скачать. Манифест не будет создан.")
+        print("   💡 Проверьте доступность релиза на GitHub и повторите запуск.")
+        print("="*80 + "\n")
+        return False
+
+    # ЭТАП 2: ОЧИСТКА УСТАРЕВШИХ ФАЙЛОВ
+    # Выполняется только после успешной обработки файлов, чтобы неудачный
+    # запуск не уничтожил ранее подготовленную версию.
+    print("\n" + "="*80)
+    print("🧹 ЭТАП 2: Проверка и очистка устаревших файлов")
+    print("="*80)
+
+    expected_files = set()
+    for component, platforms in download_map.items():
+        for platform, extensions in platforms.items():
+            for ext in extensions:
+                filename = f"aspia-{component}-{version}-{platform}.{ext}"
+                expected_files.add(filename)
+                expected_files.add(filename + ".sha256")
+                # Файлы подписи инсталляторов не должны удаляться очисткой
+                expected_files.add(filename + ".signatures")
+
+    cleaned_count = 0
+    if os.path.isdir(version_storage_dir):
+        for item in os.listdir(version_storage_dir):
+            item_path = os.path.join(version_storage_dir, item)
+            # Не трогаем каталоги и симлинки: удаляем только обычные файлы
+            if os.path.islink(item_path) or not os.path.isfile(item_path):
+                continue
+            if item in expected_files:
+                continue
+            try:
+                os.remove(item_path)
+                print(f"   🗑️  Удален устаревший файл: {item}")
+                cleaned_count += 1
+            except Exception as e:
+                print(f"   ⚠️  Не удалось удалить {item}: {e}")
+
+    if cleaned_count == 0:
+        print("   ✅ Устаревшие файлы не найдены, директория чиста.")
+    else:
+        print(f"   ✅ Очистка завершена. Удалено файлов: {cleaned_count}")
 
     # ЭТАП 3: ГЕНЕРАЦИЯ JSON МАНИФЕСТА
     print("\n" + "="*80)
     print("📄 ЭТАП 3: Генерация JSON манифеста")
     print("="*80)
-    
+
     json_filename = f"{version}.json"
     json_filepath = os.path.join(versions_dir, json_filename)
-    
+
     if save_json_file(json_filepath, manifest):
         print(f"   ✅ Манифест успешно сохранен: {json_filepath}")
         sign_json_file(json_filepath)
     else:
         fail_count += 1
-        
+
     # ИТОГОВЫЙ ОТЧЕТ
     print("\n" + "="*80)
     print("📊 ЗАВЕРШЕНИЕ РАБОТЫ")
@@ -1463,6 +1997,11 @@ def main():
     print(f"   📄 Путь к манифесту версии   : {json_filepath}")
     print("="*80 + "\n")
 
+    return fail_count == 0
+
 
 if __name__ == "__main__":
-    main()
+    success = main()
+    sys.exit(0 if success else 1)
+
+
