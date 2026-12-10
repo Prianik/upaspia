@@ -8,12 +8,19 @@ tags:
 ```
 apt update  && apt install git python3-cryptography
 ```
+
 качаю с проекта aspia_manager.py и aspia_signer
+распаковываю
 ```
 mkdir aspia-update-manager
 cd aspia-update-manager
+wget https://github.com/Prianik/upaspia/raw/refs/heads/main/aspia_signer.tar.xz
+tar -xJvf aspia_signer.tar.xz
+rm aspia_signer.tar.xz
+wget https://github.com/Prianik/upaspia/raw/refs/heads/main/aspia_manager.py
 chmod 777 *.py
 ```
+
 
 генерую приватный и публичные ключи для подписи и кладу их в  keys
 ```
