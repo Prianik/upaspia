@@ -3,9 +3,16 @@
 [![Python](https://img.shields.io/badge/Python-3.x-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-GPL--3.0-green.svg)](LICENSE)
 
-**Aspia Update Manager** — это удобный конфигуратор сервера обновлений для **Aspia 3.x.x**. Инструмент полностью соответствует официальным принципам работы сервера обновлений Aspia и автоматизирует рутинные задачи по управлению релизами, каналами обновлений и цифровыми подписями.("Это форк с канала https://github.com/lumian/aspia-update-manager)
-немного переписал для себя
+**Aspia Update Manager** — это удобный конфигуратор сервера обновлений для **Aspia 3.x.x**. 
+Инструмент поддерживает(должен)  версии > Aspia 3.7.1
+("Это форк с канала https://github.com/lumian/aspia-update-manager)
+сильно переписал для себя, чтобы работал ТОЛЬКО с подписью версии 2
 
+Бинарник aspia_signer взял у https://github.com/dchapyshev
+Все писал не сам. ИИ.
+
+Требования для сервера обновлений взял здесь
+https://github.com/dchapyshev/aspia/blob/master/source/base/update/README.md
 ---
 
 ## 📑 Содержание
@@ -52,7 +59,7 @@
 
 Для корректной работы инструмента необходимо:
 - **Python 3.x**
-- **Модуль `cryptography`**: **Обязателен** для работы скрипта `aspia_signer.py` (генерация ключей и подписание манифестов).
+- **Модуль `cryptography`**: **Обязателен** 
   - В системах на базе Debian/Ubuntu установите системный пакет:  
     ```bash
     sudo apt install python3-cryptography
@@ -61,30 +68,6 @@
     ```bash
     pip install cryptography
     ```
-
----
-
-## 🚀 Быстрый старт
-
-1. Клонируйте репозиторий:
-   ```bash
-   git clone https://github.com/lumian/aspia-update-manager.git
-   cd aspia-update-manager
-   ```
-
-2. Создайте файл настроек по умолчанию:
-   ```bash
-   ./aspia_manager.py createvars
-   ```
-
-3. Отредактируйте файл `.vars` под ваши задачи (см. раздел [Настройка](#-настройка)).
-
-4. Загрузите нужный релиз и настройте канал обновлений:
-   ```bash
-   ./aspia_manager.py download 3.1.2
-   ./aspia_manager.py channel create stable
-   ./aspia_manager.py channel stable latest 3.1.2
-   ```
 
 ---
 
@@ -133,9 +116,9 @@
 ### Примеры использования
 ```bash
 ./aspia_manager.py createvars
-./aspia_manager.py download 3.1.2
+./aspia_manager.py download 3.7.1
 ./aspia_manager.py channel create stable
-./aspia_manager.py channel stable latest 3.1.2
+./aspia_manager.py channel stable latest 3.7.1
 ./aspia_manager.py channel stable add 3.0.37 @latest
 ./aspia_manager.py channel stable list
 ./aspia_manager.py check
@@ -143,9 +126,7 @@
 ```
 
 ```bash
-./aspia_manager.py download 3.0.37
-./aspia_manager.py download 3.3.5
-./aspia_manager.py download 3.6.1
+./aspia_manager.py download 3.7.1
 ./aspia_manager.py sigauto                             # Скачать официальный stable.json в TARGET_ROOT_DIR
 ./aspia_manager.py resign
 ./aspia_manager.py check
@@ -172,7 +153,7 @@
 
 ## 🔑 Автономная подпись файлов (`aspia_signer`)
 
-В комплект входит автономный Python-скрипт `aspia_signer.py`, не привязанный к основной кодовой базе Aspia. Он полностью совместим с командами официального `aspia_signer` и позволяет:
+В комплект входит автономный Python-скрипт `aspia_signer`, не привязанный к основной кодовой базе Aspia. Он полностью совместим с командами официального `aspia_signer` и позволяет:
 - Генерировать приватный ключ в формате PEM.
 - Отображать публичный ключ при создании приватного ключа.
 - Подписывать JSON-файлы манифестов в соответствии со стандартами Aspia.
